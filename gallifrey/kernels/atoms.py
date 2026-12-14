@@ -344,7 +344,7 @@ class LinearAtom(AbstractAtom):
 
 
 class LinearWithShiftAtom(AbstractAtom):
-    """(Non-stationary) linear atom."""
+    """(Non-stationary) linear atom with shift."""
 
     name = "LinearWithShift"
     num_parameter = 3

@@ -7,7 +7,9 @@ import jax.random as jr
 import jax.tree_util as jtu
 from blackjax.smc.resampling import stratified
 from flax import nnx
-from jax import jit, lax, pmap, vmap, default_backend
+
+from jax.sharding import Mesh, PartitionSpec as P
+from jax import jit, lax, vmap, shard_map, devices, default_backend
 from jax.scipy.special import logsumexp
 from jaxtyping import Float, PRNGKeyArray
 from tensorflow_probability.substrates.jax.distributions import Distribution
@@ -16,8 +18,10 @@ from gallifrey.data import Dataset
 from gallifrey.inference.rejuvenation import rejuvenate_particle
 from gallifrey.inference.state import GPState
 from gallifrey.kernels.prior import KernelPrior
+import gallifrey.kernels.tree as gf_tree
 from gallifrey.utils.probability_calculations import calculate_marginal_log_likelihood
 from gallifrey.utils.typing import ScalarFloat, ScalarInt
+
 
 
 def calculate_mll_wrapper(
@@ -312,7 +316,6 @@ def smc_round(
         )
 
     # rejuvenate
-    @jit
     def wrapper(
         key: PRNGKeyArray,
         state: nnx.State,
@@ -334,13 +337,53 @@ def smc_round(
 
     # check whether GPU is active
     if default_backend() != "gpu":
-        # run rejuvenation on all particles, parallelised
-        final_state, _, accepted_mcmc, accepted_hmc = pmap(wrapper, in_axes=0)(
+
+        # vCPUs: If no GPU is detected, then it uses automatically all vCPUs available. 
+        # A complex combination of "shard_map" and "vmap" is used. Further, 
+        # a workaround of equinox's is implemented in order to bypass a closure issue 
+        # with equinox.  
+
+        # create mesh (mandatory for jax.shard_map)
+        cpu_mesh = Mesh(devices(), axis_names=("particles",))
+
+        # it attempts to bypass closure issue with equinox and "while loop"
+        original_bounded_loop = gf_tree.bounded_while_loop
+
+        def _scan_bounded_while_loop(cond_fun, body_fun, init_value, *, max_steps=None, buffers=None, kind=None, checkpoints=None):
+            """Patch for bypassing equinox blocakge issue"""
+            
+            return original_bounded_loop(
+                cond_fun,
+                body_fun,
+                init_value,
+                max_steps=max_steps,
+                buffers=buffers,
+                kind="bounded",
+            )
+
+        # re-build manually the kernel tree (see Saad et al. 2023). 
+        # Please do NOT confuse "kernel tree" (for automating the "grammar of kernel", 
+        # see Saad et al. 2023) with "pytree" (for compiling in JAX)!
+        gf_tree.bounded_while_loop = _scan_bounded_while_loop
+
+        # manual sharding. Added "vmap" for automaticcally stripping out extra dimension 
+        # which contains the particles/vCPU.
+        manual_sharding = shard_map(
+            vmap(wrapper, in_axes=0),
+            mesh=cpu_mesh,
+            in_specs=(P("particles"), P("particles")),
+            out_specs=(P("particles"), P("particles"), P("particles"), P("particles")),
+            check_vma=False,
+        )
+        final_state, _, accepted_mcmc, accepted_hmc = manual_sharding(
             jr.split(rejuvenate_key, num_particles),  # type: ignore
             resampled_particle_states,
         )
+            
+
     else:
-        # run rejuvenation on all particles, parallelised
+
+        # GPU: If GPU is detected, then it uses the simpler "vmap".
         final_state, _, accepted_mcmc, accepted_hmc = vmap(wrapper, in_axes=0)(
             jr.split(rejuvenate_key, num_particles),  # type: ignore
             resampled_particle_states,
@@ -383,22 +426,6 @@ def smc_round(
     )
 
 
-# @partial(
-#     jit,
-#     static_argnames=(
-#         "annealing_schedule",
-#         "num_particles",
-#         "data",
-#         "kernel_prior",
-#         "noise_prior",
-#         "fix_noise",
-#         "hmc_sampler_factory",
-#         "n_mcmc",
-#         "n_hmc",
-#         "resampling_func",
-#         "verbosity",
-#     ),
-# )
 def smc_loop(
     key: PRNGKeyArray,
     particle_states: nnx.State,
